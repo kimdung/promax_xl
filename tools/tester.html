@@ -1,0 +1,374 @@
+<!doctype html>
+<html lang="vi">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Thử HUD · xADAS HUD Link</title>
+<style>
+  :root {
+    --bg: #f6f7f9; --panel: #ffffff; --text: #16181b; --muted: #5d6670; --line: #dfe3e8;
+    --accent: #2f7d32; --accent-text: #ffffff; --danger: #c62828; --code: #eef1f4;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #0d0f12; --panel: #16191d; --text: #eef1f4; --muted: #9aa4ae; --line: #2a2f35;
+      --accent: #9be89b; --accent-text: #0b0d10; --danger: #ff6b6b; --code: #1e2227;
+    }
+  }
+  @font-face { font-family: Barlow; font-weight: 500; src: url(../ui/fonts/Barlow-Medium.ttf); }
+  @font-face { font-family: Barlow; font-weight: 600; src: url(../ui/fonts/Barlow-SemiBold.ttf); }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--text); font: 15px/1.45 system-ui, -apple-system, "Segoe UI", sans-serif; }
+  main { max-width: 1040px; margin: 0 auto; padding: 24px 16px 48px; display: grid; gap: 16px; grid-template-columns: minmax(0, 1fr); }
+  @media (min-width: 880px) { main { grid-template-columns: minmax(0, 1.1fr) minmax(0, 0.9fr); } header, .wide { grid-column: 1 / -1; } }
+  header h1 { margin: 0 0 4px; font-size: 22px; }
+  header p { margin: 0; color: var(--muted); }
+  section { background: var(--panel); border: 1px solid var(--line); border-radius: 12px; padding: 16px; display: grid; gap: 12px; align-content: start; }
+  h2 { margin: 0; font-size: 16px; }
+  .row { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+  button { font: inherit; border: 1px solid var(--line); background: var(--panel); color: var(--text); border-radius: 8px; padding: 8px 12px; cursor: pointer; min-height: 40px; }
+  button.primary { background: var(--accent); color: var(--accent-text); border-color: transparent; font-weight: 600; }
+  button[aria-pressed="true"] { outline: 2px solid var(--accent); outline-offset: 1px; }
+  button:disabled { opacity: 0.5; cursor: default; }
+  .grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
+  @media (max-width: 520px) { .grid { grid-template-columns: minmax(0, 1fr); } }
+  label { display: grid; gap: 4px; color: var(--muted); font-size: 13px; }
+  label.check { display: flex; gap: 8px; align-items: center; color: var(--text); font-size: 14px; }
+  select, input[type="number"] { font: inherit; color: var(--text); background: var(--bg); border: 1px solid var(--line); border-radius: 8px; padding: 7px 8px; min-height: 40px; width: 100%; }
+  .value { display: flex; gap: 8px; align-items: center; }
+  .value input[type="number"] { flex: 1; }
+  .value label.check { font-size: 13px; white-space: nowrap; }
+  code, pre { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
+  .hex { background: var(--code); border-radius: 8px; padding: 10px 12px; font-size: 16px; letter-spacing: 0.5px; overflow-x: auto; }
+  .status { color: var(--muted); }
+  .status.ok { color: var(--accent); font-weight: 600; }
+  .status.bad { color: var(--danger); font-weight: 600; }
+  pre.log { margin: 0; background: var(--code); border-radius: 8px; padding: 10px 12px; height: 240px; overflow: auto; font-size: 12.5px; white-space: pre-wrap; }
+  .note { color: var(--muted); font-size: 13px; margin: 0; }
+  #preview { display: block; max-width: 100%; height: auto; border-radius: 8px; background: #000000; }
+</style>
+</head>
+<body>
+<main>
+  <header>
+    <h1>Thử HUD với xADAS HUD Link v1</h1>
+    <p>Trang này đóng vai xADAS: nối tới HUD qua Bluetooth và gửi khung 10 byte theo <code>docs/giao-thuc.md</code>.</p>
+  </header>
+
+  <section class="wide" aria-labelledby="h-connect">
+    <h2 id="h-connect">Kết nối</h2>
+    <p id="support" class="note" hidden>Trình duyệt này không có Web Bluetooth. Dùng Chrome hoặc Edge trên máy tính, hoặc Chrome trên Android, và mở trang qua <code>http://localhost</code> (xem <code>docs/thu-nghiem.md</code>).</p>
+    <div class="row">
+      <button id="connect" class="primary" type="button">Kết nối HUD</button>
+      <button id="disconnect" type="button" disabled>Ngắt</button>
+      <span id="status" class="status" role="status">Chưa nối</span>
+    </div>
+    <label class="check"><input id="any-device" type="checkbox"> Hiện mọi thiết bị BLE (khi HUD chưa quảng bá UUID HUD Link)</label>
+  </section>
+
+  <section aria-labelledby="h-frame">
+    <h2 id="h-frame">Khung</h2>
+    <div class="row" id="presets" aria-label="Tình huống mẫu"></div>
+    <div class="grid">
+      <label><span>Trạng thái (<code>state</code>)</span>
+        <select id="state">
+          <option value="0">0 · Chờ</option>
+          <option value="1">1 · Đang đo</option>
+          <option value="2">2 · Dừng vì xe chậm</option>
+          <option value="3">3 · Tạm dừng vì nóng máy</option>
+          <option value="4">4 · Mất hình</option>
+        </select>
+      </label>
+      <label><span>Mức cảnh báo (<code>level</code>)</span>
+        <select id="level">
+          <option value="0">0 · Không có số</option>
+          <option value="1">1 · An toàn</option>
+          <option value="2">2 · Gần</option>
+          <option value="3">3 · Quá gần</option>
+          <option value="4">4 · Chưa phán được</option>
+        </select>
+      </label>
+      <label><span>Khoảng cách (<code>distance</code>)</span>
+        <span class="value"><input id="distance" type="number" min="0" max="65534"><label class="check"><input id="distance-none" type="checkbox"> không có</label></span>
+      </label>
+      <label><span>Mức tối thiểu (<code>minimum</code>)</span>
+        <span class="value"><input id="minimum" type="number" min="0" max="65534"><label class="check"><input id="minimum-none" type="checkbox"> không có</label></span>
+      </label>
+      <label><span>Tốc độ (<code>speed</code>)</span>
+        <span class="value"><input id="speed" type="number" min="0" max="254"><label class="check"><input id="speed-none" type="checkbox"> không có</label></span>
+      </label>
+      <div style="display: grid; gap: 8px; align-content: end">
+        <label class="check"><input id="imperial" type="checkbox"> Hệ Anh (ft, mph)</label>
+        <label class="check"><input id="test" type="checkbox"> Khung thử</label>
+      </div>
+    </div>
+    <div class="hex" id="hex" aria-label="Khung sẽ gửi"></div>
+  </section>
+
+  <section aria-labelledby="h-send">
+    <h2 id="h-send">Gửi</h2>
+    <div class="row">
+      <button id="send-once" type="button" disabled>Gửi một khung</button>
+      <button id="auto" type="button" aria-pressed="false" disabled>Tự gửi</button>
+      <button id="scenario" type="button" aria-pressed="false" disabled>Kịch bản lái</button>
+    </div>
+    <p class="note"><b>Tự gửi</b> làm như xADAS: gửi ngay khi khung đổi (cách nhau ít nhất 100 ms) và gửi lại mỗi giây. Tắt <b>Tự gửi</b> để thử HUD báo mất tín hiệu sau 3 giây.</p>
+    <p class="note"><b>Kịch bản lái</b>: 72 km/h, mức tối thiểu 55 m, xe trước tiến từ 90 m lại 30 m rồi lùi ra, lặp lại.</p>
+    <pre class="log" id="log" aria-label="Nhật ký" aria-live="polite"></pre>
+  </section>
+
+  <section aria-labelledby="h-preview">
+    <h2 id="h-preview">HUD lẽ ra hiện</h2>
+    <div class="row">
+      <label>Màn
+        <select id="layout">
+          <option value="round">Tròn 240×240</option>
+          <option value="landscape">Ngang 320×170</option>
+          <option value="portrait">Dọc 240×320</option>
+        </select>
+      </label>
+      <label class="check"><input id="mirror" type="checkbox"> Lật gương</label>
+    </div>
+    <canvas id="preview" width="240" height="240" role="img" aria-label="Màn HUD gợi ý cho khung hiện tại"></canvas>
+    <p class="note">Theo <code>docs/hien-thi.md</code>. So với HUD của bạn trong lúc gửi.</p>
+  </section>
+</main>
+
+<script src="hud-link-frame.js"></script>
+<script src="../ui/hud-view.js"></script>
+<script>
+(function () {
+  'use strict';
+  var F = window.HudLinkFrame;
+  var $ = function (id) { return document.getElementById(id); };
+
+  var PRESETS = [
+    ['An toàn', { state: 1, level: 1, speed: 72, distance: 68, minimum: 55 }],
+    ['Gần', { state: 1, level: 2, speed: 72, distance: 55, minimum: 55 }],
+    ['Quá gần', { state: 1, level: 3, speed: 72, distance: 42, minimum: 55 }],
+    ['Không có xe', { state: 1, level: 0, speed: 72, distance: null, minimum: 55 }],
+    ['Mất GPS', { state: 1, level: 4, speed: null, distance: 30, minimum: null }],
+    ['Dừng vì chậm', { state: 2, level: 0, speed: 8, distance: null, minimum: null }],
+    ['Nóng máy', { state: 3, level: 0, speed: 64, distance: null, minimum: null }],
+    ['Mất hình', { state: 4, level: 0, speed: null, distance: null, minimum: null }],
+    ['Chờ', { state: 0, level: 0, speed: null, distance: null, minimum: null }],
+    ['Hệ Anh', { state: 1, level: 3, imperial: true, speed: 45, distance: 150, minimum: 180 }]
+  ];
+
+  var device = null;
+  var characteristic = null;
+  var withoutResponse = true;
+  var seq = 0;
+  var writing = false;
+  var queued = null;
+  var lastContent = null;
+  var lastSentAt = 0;
+  var autoTimer = null;
+  var scenarioTimer = null;
+  var scenarioT = 0;
+
+  function log(text) {
+    var line = new Date().toLocaleTimeString('vi-VN') + '  ' + text + '\n';
+    var el = $('log');
+    el.textContent = (line + el.textContent).split('\n').slice(0, 60).join('\n');
+  }
+
+  function setStatus(text, kind) {
+    var el = $('status');
+    el.textContent = text;
+    el.className = 'status' + (kind ? ' ' + kind : '');
+  }
+
+  function numberOrNull(id) {
+    if ($(id + '-none').checked) return null;
+    var v = parseInt($(id).value, 10);
+    return isNaN(v) ? null : v;
+  }
+
+  function readForm() {
+    return {
+      state: parseInt($('state').value, 10),
+      level: parseInt($('level').value, 10),
+      imperial: $('imperial').checked,
+      test: $('test').checked,
+      speed: numberOrNull('speed'),
+      distance: numberOrNull('distance'),
+      minimum: numberOrNull('minimum')
+    };
+  }
+
+  function fillForm(f) {
+    $('state').value = String(f.state);
+    $('level').value = String(f.level);
+    $('imperial').checked = !!f.imperial;
+    $('test').checked = !!f.test;
+    ['speed', 'distance', 'minimum'].forEach(function (k) {
+      $(k + '-none').checked = f[k] == null;
+      if (f[k] != null) $(k).value = f[k];
+      $(k).disabled = f[k] == null;
+    });
+    render();
+  }
+
+  function drawPreview() {
+    if (!window.HudView) return;
+    var layout = $('layout').value;
+    var size = HudView.LAYOUTS[layout];
+    var canvas = $('preview');
+    if (canvas.width !== size[0] || canvas.height !== size[1]) {
+      canvas.width = size[0];
+      canvas.height = size[1];
+    }
+    HudView.draw(canvas.getContext('2d'), HudView.viewOf(readForm(), 'live'), layout, $('mirror').checked);
+  }
+
+  function render() {
+    $('hex').textContent = F.toHex(F.encode(Object.assign({ seq: seq & 0xff }, readForm())));
+    drawPreview();
+    if (autoTimer) sendIfChanged();
+  }
+
+  function contentKey(frame) {
+    return F.toHex(F.encode(Object.assign({}, frame, { seq: 0 })));
+  }
+
+  function write(bytes) {
+    if (!characteristic) return;
+    if (writing) { queued = bytes; return; }
+    writing = true;
+    var p = withoutResponse ? characteristic.writeValueWithoutResponse(bytes) : characteristic.writeValueWithResponse(bytes);
+    p.then(function () {
+      log('gửi ' + F.toHex(bytes));
+    }, function (e) {
+      log('lỗi ghi: ' + e.message);
+    }).then(function () {
+      writing = false;
+      if (queued) { var next = queued; queued = null; write(next); }
+    });
+  }
+
+  function send(frame) {
+    var bytes = F.encode(Object.assign({ seq: seq }, frame));
+    seq = (seq + 1) & 0xff;
+    lastContent = contentKey(frame);
+    lastSentAt = Date.now();
+    write(bytes);
+    render();
+  }
+
+  // Như xADAS: khung đổi thì gửi, cách lần trước ít nhất 100 ms; không đổi thì 1 giây gửi lại.
+  function sendIfChanged() {
+    var frame = readForm();
+    var since = Date.now() - lastSentAt;
+    if ((contentKey(frame) !== lastContent && since >= 100) || since >= 1000) send(frame);
+  }
+
+  function setAuto(on) {
+    if (autoTimer) { clearInterval(autoTimer); autoTimer = null; }
+    if (on) autoTimer = setInterval(sendIfChanged, 50);
+    $('auto').setAttribute('aria-pressed', String(on));
+    if (on) sendIfChanged();
+  }
+
+  function scenarioStep() {
+    var period = 160; // 200 ms × 160 = 32 giây cho một lượt tới và lui
+    var phase = scenarioT % period;
+    var d = phase < period / 2 ? 90 - (phase * 60) / (period / 2) : 30 + ((phase - period / 2) * 60) / (period / 2);
+    d = Math.round(d);
+    var min = 55;
+    var level = d < min ? 3 : d < min + 5 ? 2 : 1;
+    fillForm({ state: 1, level: level, speed: 72, distance: d, minimum: min });
+    scenarioT++;
+  }
+
+  function setScenario(on) {
+    if (scenarioTimer) { clearInterval(scenarioTimer); scenarioTimer = null; }
+    if (on) { scenarioT = 0; scenarioStep(); scenarioTimer = setInterval(scenarioStep, 200); setAuto(true); }
+    $('scenario').setAttribute('aria-pressed', String(on));
+  }
+
+  function setConnected(on) {
+    ['send-once', 'auto', 'scenario'].forEach(function (id) { $(id).disabled = !on; });
+    $('disconnect').disabled = !on;
+    $('connect').disabled = on;
+    if (!on) { setAuto(false); setScenario(false); characteristic = null; }
+  }
+
+  function readModel(server) {
+    return server.getPrimaryService('device_information')
+      .then(function (s) { return s.getCharacteristic('model_number_string'); })
+      .then(function (c) { return c.readValue(); })
+      .then(function (v) { return new TextDecoder().decode(v); })
+      .catch(function () { return null; });
+  }
+
+  function connect() {
+    var options = $('any-device').checked
+      ? { acceptAllDevices: true, optionalServices: [F.SERVICE_UUID, 'device_information'] }
+      : { filters: [{ services: [F.SERVICE_UUID] }], optionalServices: ['device_information'] };
+    setStatus('Đang chọn HUD…');
+    navigator.bluetooth.requestDevice(options).then(function (d) {
+      device = d;
+      device.addEventListener('gattserverdisconnected', function () {
+        setConnected(false);
+        setStatus('Đã ngắt', 'bad');
+        log('mất kết nối');
+      });
+      setStatus('Đang nối ' + (d.name || 'HUD') + '…');
+      return d.gatt.connect();
+    }).then(function (server) {
+      return readModel(server).then(function (model) {
+        return server.getPrimaryService(F.SERVICE_UUID).then(function (s) {
+          return s.getCharacteristic(F.FRAME_UUID);
+        }).then(function (c) {
+          characteristic = c;
+          withoutResponse = c.properties.writeWithoutResponse;
+          if (!withoutResponse && !c.properties.write) throw new Error('characteristic khung không cho ghi');
+          setConnected(true);
+          setStatus('Đã nối: ' + (device.name || 'HUD') + (model ? ' · ' + model : ''), 'ok');
+          log('đã nối, ghi bằng ' + (withoutResponse ? 'Write Without Response' : 'Write'));
+          send(readForm());
+        });
+      });
+    }).catch(function (e) {
+      if (device && device.gatt.connected) device.gatt.disconnect();
+      setConnected(false);
+      setStatus(e.name === 'NotFoundError' ? 'Chưa chọn HUD' : 'Không nối được: ' + e.message, 'bad');
+    });
+  }
+
+  if (!navigator.bluetooth) {
+    $('support').hidden = false;
+    $('connect').disabled = true;
+  }
+
+  PRESETS.forEach(function (p) {
+    var b = document.createElement('button');
+    b.type = 'button';
+    b.textContent = p[0];
+    b.addEventListener('click', function () { setScenario(false); fillForm(p[1]); });
+    $('presets').appendChild(b);
+  });
+
+  ['state', 'level', 'speed', 'distance', 'minimum', 'imperial', 'test'].forEach(function (id) {
+    $(id).addEventListener('input', render);
+  });
+  ['speed', 'distance', 'minimum'].forEach(function (k) {
+    $(k + '-none').addEventListener('change', function () { $(k).disabled = this.checked; render(); });
+  });
+
+  $('connect').addEventListener('click', connect);
+  $('disconnect').addEventListener('click', function () { if (device) device.gatt.disconnect(); });
+  $('send-once').addEventListener('click', function () { send(readForm()); });
+  $('auto').addEventListener('click', function () { setAuto(!autoTimer); if (!autoTimer) setScenario(false); });
+  $('scenario').addEventListener('click', function () { setScenario(!scenarioTimer); });
+
+  $('layout').addEventListener('change', drawPreview);
+  $('mirror').addEventListener('change', drawPreview);
+  if (document.fonts) document.fonts.load('500 92px Barlow').then(drawPreview, drawPreview);
+
+  fillForm(PRESETS[0][1]);
+})();
+</script>
+</body>
+</html>
