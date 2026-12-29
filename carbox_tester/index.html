@@ -1,0 +1,713 @@
+<!doctype html>
+<!--
+  CarBox Tester — đóng vai app CarBoxPro nối vào service BLE c4b0 của firmware Promax
+  (theo tài liệu "CarBoxPro OEM Partner SDK v1", ~/Downloads/carbox_oem_ble).
+
+  Chạy (Web Bluetooth cần secure context, localhost là đủ):
+    cd tools/carbox_tester && python3 -m http.server 8000
+  rồi mở http://localhost:8000 bằng Chrome/Edge.
+
+  Giao thức:
+    - Service c4b00001-..., CTRL c4b00002 (ghi), TELEM c4b00003 (notify), CHAL c4b00004 (đọc nonce 16B)
+    - Bắt tay: đọc CHAL -> ghi [01 | app_nonce 16 | HMAC(PSK, "CBAUTH1"+esp_nonce+app_nonce)[0..15]]
+      enc_key = SHA256(PSK+"CBENC1"+esp_nonce+app_nonce)[0..15], mac_key tương tự với "CBMAC1"
+    - Notify: [CB | seq u32 LE | AES-128-CTR(enc_key, esp_nonce[0..7]+seq BE+00000000) | HMAC(mac_key)[0..7]]
+    - Lệnh: 0x02 (không prefix), 0x03 "CBTIME1", 0x04 "CBSPEED1", 0x05 "CBALRT1"; chung 1 bộ đếm seq
+-->
+<html lang="vi">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>CarBox Tester</title>
+<style>
+  :root {
+    --bg: #f6f7f9; --panel: #ffffff; --text: #1d2330; --muted: #667085; --border: #d9dee7;
+    --accent: #2563eb; --ok: #15803d; --warn: #b45309; --err: #b91c1c;
+    --mono: ui-monospace, SFMono-Regular, Menlo, monospace;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #12151b; --panel: #1b2029; --text: #e6e9ef; --muted: #98a2b3; --border: #2e3644;
+      --accent: #60a5fa; --ok: #4ade80; --warn: #fbbf24; --err: #f87171;
+    }
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; padding: 16px; background: var(--bg); color: var(--text); font: 14px/1.45 system-ui, sans-serif; }
+  h1 { font-size: 20px; margin: 0 0 12px; }
+  h2 { font-size: 15px; margin: 0 0 8px; }
+  .grid { display: grid; gap: 12px; grid-template-columns: repeat(auto-fit, minmax(320px, 1fr)); }
+  .panel { background: var(--panel); border: 1px solid var(--border); border-radius: 8px; padding: 12px; }
+  .row { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; margin: 6px 0; }
+  label { color: var(--muted); }
+  input, select, button { font: inherit; color: var(--text); background: var(--bg); border: 1px solid var(--border); border-radius: 6px; padding: 4px 8px; }
+  input[type=number] { width: 80px; }
+  input.wide { flex: 1; min-width: 160px; }
+  button { cursor: pointer; background: var(--accent); color: #fff; border: none; }
+  button.secondary { background: var(--bg); color: var(--text); border: 1px solid var(--border); }
+  button:disabled { opacity: .5; cursor: default; }
+  .status { font-weight: 600; }
+  .status.on { color: var(--ok); } .status.off { color: var(--muted); } .status.bad { color: var(--err); }
+  .mono { font-family: var(--mono); font-size: 12px; }
+  #log { height: 320px; overflow: auto; white-space: pre-wrap; word-break: break-all; }
+  .tx { color: var(--accent); } .rx { color: var(--ok); } .warn { color: var(--warn); } .err { color: var(--err); }
+  table { border-collapse: collapse; width: 100%; }
+  th, td { border: 1px solid var(--border); padding: 4px 6px; text-align: left; vertical-align: top; }
+  th { width: 38%; color: var(--muted); font-weight: normal; }
+  .hint { color: var(--muted); font-size: 12px; }
+</style>
+</head>
+<body>
+<h1>CarBox Tester</h1>
+<p class="hint">Đóng vai app CarBoxPro nối vào service <span class="mono">c4b00001</span> của Promax. Chạy song song được với VietMap Live / H50 Tester (firmware cho tối đa 3 kết nối).</p>
+
+<div class="grid">
+  <div class="panel">
+    <h2>Kết nối &amp; xác thực</h2>
+    <div class="row"><span class="status off" id="connStatus">Chưa kết nối</span></div>
+    <div class="row">
+      <button id="btnConnect">Kết nối</button>
+      <button id="btnConnectAll" class="secondary">Kết nối (hiện mọi thiết bị)</button>
+      <button id="btnDisconnect" class="secondary">Ngắt</button>
+    </div>
+    <div class="row"><label>PSK</label>
+      <select id="pskSel">
+        <option value="oem" selected>OEM (theo tài liệu)</option>
+        <option value="wrong">Khoá sai (thử firmware từ chối)</option>
+        <option value="custom">Tuỳ nhập</option>
+      </select>
+    </div>
+    <div class="row"><input id="pskHex" class="wide mono" spellcheck="false"></div>
+    <div class="row">
+      <button id="btnAuth">Xác thực</button>
+      <label><input type="checkbox" id="autoAuth" checked> Tự xác thực sau khi nối</label>
+    </div>
+    <div class="row"><span class="status off" id="authStatus">Chưa xác thực</span></div>
+    <p class="hint">Firmware không trả lỗi ATT khi khoá sai (ghi luôn thành công). Nhận biết xác thực hỏng bằng việc <b>không có snapshot</b> nào tới, hoặc snapshot sai HMAC.</p>
+  </div>
+
+  <div class="panel">
+    <h2>Snapshot nhận được (CHR_CB_TELEM)</h2>
+    <table class="mono" id="snapTable"><tbody>
+      <tr><th>Số gói / seq cuối</th><td id="sCount">-</td></tr>
+      <tr><th>Loại</th><td id="sType">-</td></tr>
+      <tr><th>Cờ trạng thái</th><td id="sFlags">-</td></tr>
+      <tr><th>Giới hạn tốc độ</th><td id="sLimit">-</td></tr>
+      <tr><th>Tốc độ hiện tại</th><td id="sSpeed">-</td></tr>
+      <tr><th>ban1 / ban2</th><td id="sBan">-</td></tr>
+      <tr><th>Cảnh báo 1</th><td id="sA0">-</td></tr>
+      <tr><th>Cảnh báo 2</th><td id="sA1">-</td></tr>
+      <tr><th>age cmd2 / cmd3</th><td id="sAge">-</td></tr>
+      <tr><th>Tên đường</th><td id="sRoad">-</td></tr>
+    </tbody></table>
+  </div>
+</div>
+
+<div class="grid" style="margin-top:12px">
+  <div class="panel">
+    <h2>Lệnh CarBox → Promax</h2>
+    <div class="row"><label>Kiểu ghi</label>
+      <select id="writeMode"><option value="rsp" selected>Write (có phản hồi)</option><option value="nr">Write without response</option></select>
+      <label>seq kế tiếp</label><span class="mono" id="txSeqInfo">-</span>
+    </div>
+
+    <div class="row"><b>0x02</b><label>cmd_id</label><input type="number" id="c2id" value="2" min="0" max="255"><label>arg</label><input type="number" id="c2arg" value="0" min="0" max="255"><button data-cmd="c2">Gửi</button></div>
+    <p class="hint">cmd_id = 2: yêu cầu gửi lại snapshot ngay.</p>
+
+    <div class="row"><b>0x03</b><label>UTC (giây)</label><input id="c3utc" class="wide mono"><button id="btnNow" class="secondary">Giờ máy</button></div>
+    <div class="row"><label>Múi giờ (giây)</label><input type="number" id="c3tz" style="width:100px"><button data-cmd="c3">Gửi</button></div>
+
+    <div class="row"><b>0x04</b><label>km/h</label><input type="number" id="c4spd" value="45" min="0" max="255">
+      <label><input type="checkbox" id="c4valid" checked> hợp lệ</label>
+      <label><input type="checkbox" id="c4ecu" checked> từ ECU</label>
+      <button data-cmd="c4">Gửi</button></div>
+    <div class="row"><label>Gửi lặp mỗi</label><input type="number" id="c4period" value="1000" min="100"><label>ms</label>
+      <label><input type="checkbox" id="c4ramp"> tự tăng 0→120</label>
+      <button id="btnSpeedLoop" class="secondary">Bắt đầu lặp</button></div>
+
+    <div class="row"><button id="btnReplay" class="secondary">Gửi lại gói vừa rồi (thử chống replay)</button></div>
+  </div>
+
+  <div class="panel">
+    <h2>0x05 Cảnh báo CarBox</h2>
+    <p class="hint">Firmware Promax hiện <b>bỏ qua</b> lệnh này (không hiển thị cảnh báo từ CarBox). Giữ lại để thử khi cần.</p>
+    <div class="row"><label><input type="checkbox" id="c5active" checked> active (bỏ chọn = xoá biển)</label></div>
+    <div class="row"><label>giới hạn km/h</label><input type="number" id="c5limit" value="60" min="0" max="255"></div>
+    <div class="row"><label>ban1</label><select id="c5ban1"></select></div>
+    <div class="row"><label>ban2</label><select id="c5ban2"></select></div>
+    <div class="row"><label>cảnh báo 1</label><select id="c5t0"></select></div>
+    <div class="row"><label>m</label><input type="number" id="c5d0" value="500"><label>value (km/h với 0xF0)</label><input type="number" id="c5v0" value="0"></div>
+    <div class="row"><label>cảnh báo 2</label><select id="c5t1"></select></div>
+    <div class="row"><label>m</label><input type="number" id="c5d1" value="0"><label>value</label><input type="number" id="c5v1" value="0"></div>
+    <div class="row"><label>tên đường</label><input id="c5road" class="wide" value="Đại lộ Thăng Long"></div>
+    <div class="row"><label><input type="checkbox" id="c5hardcut" checked> cắt cứng 31 byte như app (có thể đứt giữa ký tự UTF-8)</label></div>
+    <div class="row"><button data-cmd="c5">Gửi 0x05</button><span class="mono" id="c5info"></span></div>
+  </div>
+</div>
+
+<div class="panel" style="margin-top:12px">
+  <div class="row"><h2 style="margin:0">Log</h2><button id="btnClear" class="secondary">Xoá</button></div>
+  <div id="log" class="mono"></div>
+</div>
+
+<script>
+'use strict';
+
+const SERVICE = 'c4b00001-7f2a-4c8e-9b1d-e3a5f6081201';
+const CHR_CTRL = 'c4b00002-7f2a-4c8e-9b1d-e3a5f6081201';
+const CHR_TELEM = 'c4b00003-7f2a-4c8e-9b1d-e3a5f6081201';
+const CHR_CHAL = 'c4b00004-7f2a-4c8e-9b1d-e3a5f6081201';
+
+// PSK OEM trong carbox_oem_proto.c của tài liệu
+const OEM_PSK_HEX = '98E38CA2D5902E31C74A0A42A590C194869BA6948FBE364407270143CFA8035E';
+const WRONG_PSK_HEX = '00'.repeat(32);
+
+const BANS = [
+  [0, 'Không có'], [1, 'Cấm vượt'], [2, 'Cấm dừng & đỗ'], [3, 'Cấm đỗ'], [4, 'Cấm đỗ ngày lẻ'], [5, 'Cấm đỗ ngày chẵn'],
+];
+const SIGNS = [
+  [0x00, 'Không có'], [0x01, 'Trạm thu phí'], [0x02, 'Hầm đường bộ'], [0x03, 'Trạm thu phí ETC'], [0x04, 'Giao đường sắt'],
+  [0x05, 'Vào khu dân cư'], [0x06, 'Ra khu dân cư'], [0x07, 'Trạm dừng nghỉ'], [0x08, 'Camera đèn đỏ'],
+  [0x09, 'Camera phạt nguội'], [0x0A, 'Camera tốc độ'], [0x0B, 'Cấm vượt'], [0x0C, 'Hết cấm vượt'], [0x0D, 'Đi chậm'],
+  [0x0E, 'Điểm SOS'], [0x0F, 'Camera AI / an ninh'], [0x10, 'Cấm đi thẳng'], [0x11, 'Cấm thẳng & rẽ trái'],
+  [0x12, 'Cấm thẳng & rẽ phải'], [0x13, 'Cấm rẽ trái'], [0x14, 'Cấm rẽ trái & phải'], [0x15, 'Cấm rẽ trái & quay đầu'],
+  [0x16, 'Cấm rẽ phải'], [0x17, 'Cấm rẽ phải & quay đầu'], [0x18, 'Cấm quay đầu trái'], [0x19, 'Cấm quay đầu phải'],
+  [0xF0, 'Tốc độ giới hạn sắp tới'],
+];
+const SIGN_NAMES = Object.fromEntries(SIGNS);
+const BAN_NAMES = Object.fromEntries(BANS);
+
+// ------------------------------------------------------------------ helpers
+
+const $ = (id) => document.getElementById(id);
+const hex = (bytes) => Array.from(bytes, (b) => b.toString(16).padStart(2, '0').toUpperCase()).join(' ');
+const hex2 = (v) => v.toString(16).padStart(2, '0').toUpperCase();
+const enc = new TextEncoder();
+
+function parseHex(text) {
+  const clean = text.replace(/0x/gi, '').replace(/[^0-9a-f]/gi, '');
+  if (clean.length % 2 !== 0) {
+    throw new Error('Chuỗi hex lẻ số ký tự');
+  }
+  const out = new Uint8Array(clean.length / 2);
+  for (let i = 0; i < out.length; i++) {
+    out[i] = parseInt(clean.substr(i * 2, 2), 16);
+  }
+  return out;
+}
+
+function concat(...parts) {
+  const total = parts.reduce((n, p) => n + p.length, 0);
+  const out = new Uint8Array(total);
+  let off = 0;
+  for (const p of parts) {
+    out.set(p, off);
+    off += p.length;
+  }
+  return out;
+}
+
+function u32le(v) {
+  return new Uint8Array([v & 0xFF, (v >>> 8) & 0xFF, (v >>> 16) & 0xFF, (v >>> 24) & 0xFF]);
+}
+
+function readU32le(b, off) {
+  return (b[off] | (b[off + 1] << 8) | (b[off + 2] << 16) | (b[off + 3] << 24)) >>> 0;
+}
+
+function ctEqual(a, b) {
+  if (a.length !== b.length) {
+    return false;
+  }
+  let diff = 0;
+  for (let i = 0; i < a.length; i++) {
+    diff |= a[i] ^ b[i];
+  }
+  return diff === 0;
+}
+
+function log(text, cls = '') {
+  const el = $('log');
+  const line = document.createElement('div');
+  if (cls) {
+    line.className = cls;
+  }
+  line.textContent = `${new Date().toLocaleTimeString('vi-VN', { hour12: false })}.${String(Date.now() % 1000).padStart(3, '0')}  ${text}`;
+  el.appendChild(line);
+  el.scrollTop = el.scrollHeight;
+}
+
+function fillSelect(id, items, selected = 0) {
+  const sel = $(id);
+  for (const [v, name] of items) {
+    const opt = document.createElement('option');
+    opt.value = v;
+    opt.textContent = `${hex2(v)} ${name}`;
+    if (v === selected) {
+      opt.selected = true;
+    }
+    sel.appendChild(opt);
+  }
+}
+
+// ------------------------------------------------------------------ crypto (WebCrypto)
+
+async function hmac(key, msg) {
+  const k = await crypto.subtle.importKey('raw', key, { name: 'HMAC', hash: 'SHA-256' }, false, ['sign']);
+  return new Uint8Array(await crypto.subtle.sign('HMAC', k, msg));
+}
+
+async function sha256(msg) {
+  return new Uint8Array(await crypto.subtle.digest('SHA-256', msg));
+}
+
+// iv16 = esp_nonce[0..7] || seq BE || 00000000; mbedtls tăng cả block 128 bit, WebCrypto tăng 64 bit cuối:
+// giống nhau vì gói ngắn, không bao giờ tràn 32 bit thấp.
+async function aesCtr(key, seq, data) {
+  const iv = new Uint8Array(16);
+  iv.set(session.espNonce.subarray(0, 8), 0);
+  iv[8] = (seq >>> 24) & 0xFF;
+  iv[9] = (seq >>> 16) & 0xFF;
+  iv[10] = (seq >>> 8) & 0xFF;
+  iv[11] = seq & 0xFF;
+  const k = await crypto.subtle.importKey('raw', key, { name: 'AES-CTR' }, false, ['encrypt', 'decrypt']);
+  return new Uint8Array(await crypto.subtle.decrypt({ name: 'AES-CTR', counter: iv, length: 64 }, k, data));
+}
+
+// ------------------------------------------------------------------ BLE & phiên
+
+let device = null;
+let chrCtrl = null;
+let chrTelem = null;
+let chrChal = null;
+
+const session = {
+  authenticated: false,
+  espNonce: null,
+  encKey: null,
+  macKey: null,
+  txSeq: 1,         // seq chung cho mọi lệnh 0x02..0x05
+  lastRxSeq: 0,     // seq snapshot cuối, chống replay
+  rxCount: 0,
+};
+let lastPacket = null;
+
+function setConn(text, cls) {
+  const el = $('connStatus');
+  el.textContent = text;
+  el.className = `status ${cls}`;
+}
+
+function setAuth(text, cls) {
+  const el = $('authStatus');
+  el.textContent = text;
+  el.className = `status ${cls}`;
+}
+
+function updateSeqInfo() {
+  $('txSeqInfo').textContent = session.authenticated ? String(session.txSeq) : '-';
+}
+
+function resetSession() {
+  session.authenticated = false;
+  session.espNonce = null;
+  session.encKey = null;
+  session.macKey = null;
+  session.txSeq = 1;
+  session.lastRxSeq = 0;
+  session.rxCount = 0;
+  lastPacket = null;
+  updateSeqInfo();
+}
+
+async function connect(acceptAll) {
+  try {
+    const opts = acceptAll
+      ? { acceptAllDevices: true, optionalServices: [SERVICE] }
+      : { filters: [{ namePrefix: 'Promax' }, { namePrefix: 'VIETMAP' }, { services: [SERVICE] }], optionalServices: [SERVICE] };
+    device = await navigator.bluetooth.requestDevice(opts);
+    device.addEventListener('gattserverdisconnected', onDisconnected);
+    setConn(`Đang nối ${device.name || device.id}...`, 'off');
+    const server = await device.gatt.connect();
+    const svc = await server.getPrimaryService(SERVICE);
+    chrCtrl = await svc.getCharacteristic(CHR_CTRL);
+    chrTelem = await svc.getCharacteristic(CHR_TELEM);
+    chrChal = await svc.getCharacteristic(CHR_CHAL);
+    chrTelem.addEventListener('characteristicvaluechanged', onTelem);
+    // Như app: bật notify trước rồi mới đọc challenge
+    await chrTelem.startNotifications();
+    setConn(`Đã nối ${device.name || device.id}`, 'on');
+    log(`Đã nối ${device.name || device.id}, bật notify TELEM`);
+    resetSession();
+    setAuth('Chưa xác thực', 'off');
+    if ($('autoAuth').checked) {
+      await authenticate();
+    }
+  } catch (e) {
+    log(`Lỗi kết nối: ${e.message}`, 'err');
+    setConn('Chưa kết nối', 'off');
+  }
+}
+
+function onDisconnected() {
+  log('Mất kết nối', 'warn');
+  setConn('Chưa kết nối', 'off');
+  setAuth('Chưa xác thực', 'off');
+  stopSpeedLoop();
+  resetSession();
+  chrCtrl = chrTelem = chrChal = null;
+}
+
+function currentPsk() {
+  const psk = parseHex($('pskHex').value);
+  if (psk.length !== 32) {
+    throw new Error(`PSK phải 32 byte (đang ${psk.length})`);
+  }
+  return psk;
+}
+
+async function authenticate() {
+  if (!chrChal) {
+    log('Chưa kết nối', 'err');
+    return;
+  }
+  try {
+    const psk = currentPsk();
+    resetSession();
+    const chal = new Uint8Array((await chrChal.readValue()).buffer);
+    log(`RX CHAL (${chal.length}B): ${hex(chal)}`, 'rx');
+    if (chal.length !== 16) {
+      log('Challenge không đủ 16 byte', 'err');
+      setAuth('Challenge sai độ dài', 'bad');
+      return;
+    }
+    const appNonce = crypto.getRandomValues(new Uint8Array(16));
+    const tag = (await hmac(psk, concat(enc.encode('CBAUTH1'), chal, appNonce))).subarray(0, 16);
+    const pkt = concat(new Uint8Array([0x01]), appNonce, tag);
+    await chrCtrl.writeValueWithResponse(pkt);
+    log(`TX 0x01 auth (${pkt.length}B): ${hex(pkt)}`, 'tx');
+
+    session.espNonce = chal;
+    session.encKey = (await sha256(concat(psk, enc.encode('CBENC1'), chal, appNonce))).subarray(0, 16);
+    session.macKey = (await sha256(concat(psk, enc.encode('CBMAC1'), chal, appNonce))).subarray(0, 16);
+    session.authenticated = true;
+    updateSeqInfo();
+    setAuth('Đã gửi xác thực, chờ snapshot đầu tiên...', 'off');
+    log(`enc_key ${hex(session.encKey)} | mac_key ${hex(session.macKey)}`);
+  } catch (e) {
+    log(`Lỗi xác thực: ${e.message}`, 'err');
+    setAuth(`Ghi auth lỗi: ${e.message}`, 'bad');
+  }
+}
+
+// ------------------------------------------------------------------ nhận snapshot
+
+async function onTelem(ev) {
+  const buf = new Uint8Array(ev.target.value.buffer);
+  log(`RX TELEM (${buf.length}B): ${hex(buf)}`, 'rx');
+  if (!session.authenticated) {
+    log('Nhận notify khi chưa xác thực -> bỏ qua', 'warn');
+    return;
+  }
+  if (buf.length < 5 + 29 + 8 || buf[0] !== 0xCB) {
+    log(`Khung không hợp lệ (cần >= 42B và byte0 = CB). Nếu đúng 20B: MTU chưa được nâng, gói bị cắt.`, 'err');
+    return;
+  }
+  const seq = readU32le(buf, 1);
+  const body = buf.subarray(0, buf.length - 8);
+  const tag = buf.subarray(buf.length - 8);
+  const expected = (await hmac(session.macKey, body)).subarray(0, 8);
+  if (!ctEqual(tag, expected)) {
+    log(`HMAC sai (seq ${seq}) -> khoá phiên không khớp firmware (PSK sai / firmware từ chối auth)`, 'err');
+    setAuth('Snapshot sai HMAC', 'bad');
+    return;
+  }
+  if (seq <= session.lastRxSeq) {
+    log(`seq ${seq} <= seq trước ${session.lastRxSeq} -> replay, bỏ qua`, 'err');
+    return;
+  }
+  session.lastRxSeq = seq;
+  session.rxCount++;
+  const plain = await aesCtr(session.encKey, seq, buf.subarray(5, buf.length - 8));
+  log(`  plain (${plain.length}B): ${hex(plain)}`);
+  setAuth('Đã xác thực, snapshot hợp lệ', 'on');
+  showSnapshot(seq, plain);
+}
+
+function alertText(p, off) {
+  const type = p[off];
+  const icon = p[off + 1];
+  const value = p[off + 2];
+  const dist = readU32le(p, off + 4);
+  const name = SIGN_NAMES[type] ?? 'không rõ';
+  const v = type === 0xF0 ? ` ${value} km/h` : (value ? ` value=${value}` : '');
+  return `${hex2(type)} ${name}${v}, ${dist} m${icon ? `, icon=${icon}` : ''}`;
+}
+
+function showSnapshot(seq, p) {
+  if (p.length < 29 || p[0] !== 0x01) {
+    log(`Snapshot version/độ dài lạ: ver=${hex2(p[0])} len=${p.length}`, 'err');
+    return;
+  }
+  $('sCount').textContent = `${session.rxCount} / ${seq}`;
+  $('sType').textContent = p[1] === 0x01 ? '01 Telemetry' : (p[1] === 0x02 ? '02 Heartbeat' : hex2(p[1]));
+  const f = p[2];
+  const bits = [];
+  bits.push(f & 0x01 ? '0x01 VietMap live' : '0x01 tắt (CarBox được gửi 0x05)');
+  if (f & 0x20) {
+    bits.push('0x20 có màn Promax');
+  }
+  bits.push(f & 0x40 ? '0x40 mode HUD' : 'mode H50');
+  const other = f & ~0x61;
+  if (other) {
+    bits.push(`bit lạ ${hex2(other)}`);
+  }
+  $('sFlags').textContent = `${hex2(f)}: ${bits.join(', ')}`;
+  $('sLimit').textContent = p[3] ? `${p[3]} km/h` : '0 (không có)';
+  $('sSpeed').textContent = `${p[4]} km/h`;
+  $('sBan').textContent = `${BAN_NAMES[p[5]] ?? p[5]} / ${BAN_NAMES[p[6]] ?? p[6]}`;
+  const count = p[7];
+  $('sA0').textContent = count >= 1 ? alertText(p, 8) : '-';
+  $('sA1').textContent = count >= 2 ? alertText(p, 16) : '-';
+  const age2 = p[24] | (p[25] << 8);
+  const age3 = p[26] | (p[27] << 8);
+  $('sAge').textContent = `${age2 === 0xFFFF ? 'N/A' : `${age2} ms`} / ${age3 === 0xFFFF ? 'N/A' : `${age3} ms`}`;
+  const rlen = p[28];
+  if (29 + rlen !== p.length) {
+    log(`road_name_len = ${rlen} nhưng còn ${p.length - 29}B`, 'warn');
+  }
+  const road = new TextDecoder('utf-8', { fatal: false }).decode(p.subarray(29, 29 + rlen));
+  $('sRoad').textContent = rlen ? `${road} (${rlen}B)` : '(trống)';
+}
+
+// ------------------------------------------------------------------ gửi lệnh
+
+async function writeCtrl(pkt, label) {
+  if (!chrCtrl) {
+    log('Chưa kết nối', 'err');
+    return;
+  }
+  try {
+    if ($('writeMode').value === 'nr') {
+      await chrCtrl.writeValueWithoutResponse(pkt);
+    } else {
+      await chrCtrl.writeValueWithResponse(pkt);
+    }
+    lastPacket = { pkt, label };
+    log(`TX ${label} (${pkt.length}B): ${hex(pkt)}`, 'tx');
+  } catch (e) {
+    log(`TX ${label} lỗi: ${e.message}`, 'err');
+  }
+}
+
+function nextSeq() {
+  if (!session.authenticated) {
+    throw new Error('Chưa xác thực');
+  }
+  const s = session.txSeq;
+  session.txSeq = (session.txSeq + 1) >>> 0 || 1;
+  updateSeqInfo();
+  return s;
+}
+
+async function sealCmd(prefix, body) {
+  const msg = prefix ? concat(enc.encode(prefix), body) : body;
+  const mac = (await hmac(session.macKey, msg)).subarray(0, 8);
+  return concat(body, mac);
+}
+
+function clampByte(id) {
+  const v = Number($(id).value) | 0;
+  return Math.max(0, Math.min(255, v));
+}
+
+async function sendC2() {
+  const body = concat(new Uint8Array([0x02, clampByte('c2id'), clampByte('c2arg')]), u32le(nextSeq()));
+  await writeCtrl(await sealCmd(null, body), '0x02 control');
+}
+
+async function sendC3() {
+  const utc = BigInt($('c3utc').value.trim() || '0');
+  const tz = Number($('c3tz').value) | 0;
+  const b = new Uint8Array(17);
+  const dv = new DataView(b.buffer);
+  b[0] = 0x03;
+  dv.setUint32(1, nextSeq(), true);
+  dv.setBigInt64(5, utc, true);
+  dv.setInt32(13, tz, true);
+  await writeCtrl(await sealCmd('CBTIME1', b), `0x03 time ${utc} tz ${tz}`);
+}
+
+async function sendC4(speed) {
+  const flags = ($('c4valid').checked ? 0x01 : 0) | ($('c4ecu').checked ? 0x02 : 0);
+  const body = concat(new Uint8Array([0x04]), u32le(nextSeq()), new Uint8Array([speed, flags]));
+  await writeCtrl(await sealCmd('CBSPEED1', body), `0x04 speed ${speed} flags ${hex2(flags)}`);
+}
+
+// Cắt UTF-8 về <= max byte, không để đứt giữa ký tự
+function utf8Trim(bytes, max) {
+  if (bytes.length <= max) {
+    return bytes;
+  }
+  let end = max;
+  while (end > 0 && (bytes[end] & 0xC0) === 0x80) {
+    end--;
+  }
+  return bytes.subarray(0, end);
+}
+
+function roadBytes() {
+  const raw = enc.encode($('c5road').value);
+  return $('c5hardcut').checked ? raw.subarray(0, 31) : utf8Trim(raw, 31);
+}
+
+function updateC5Info() {
+  const raw = enc.encode($('c5road').value);
+  const sent = roadBytes();
+  $('c5info').textContent = `tên ${raw.length}B → gửi ${sent.length}B`;
+}
+
+async function sendC5() {
+  const active = $('c5active').checked;
+  const slots = [];
+  for (let i = 0; i < 2; i++) {
+    const type = Number($(`c5t${i}`).value);
+    if (type !== 0) {
+      slots.push([type, clampByte(`c5v${i}`), Math.max(0, Number($(`c5d${i}`).value) >>> 0)]);
+    }
+  }
+  const road = roadBytes();
+  const b = new Uint8Array(23 + road.length);
+  b[0] = 0x05;
+  b.set(u32le(nextSeq()), 1);
+  b[5] = active ? 0x01 : 0x00;
+  b[6] = clampByte('c5limit');
+  b[7] = Number($('c5ban1').value);
+  b[8] = Number($('c5ban2').value);
+  b[9] = slots.length;
+  slots.forEach(([type, value, dist], i) => {
+    const off = 10 + i * 6;
+    b[off] = type;
+    b[off + 1] = value;
+    b.set(u32le(dist), off + 2);
+  });
+  b[22] = road.length;
+  b.set(road, 23);
+  await writeCtrl(await sealCmd('CBALRT1', b), `0x05 alerts ${active ? 'active' : 'clear'}`);
+}
+
+let speedTimer = null;
+let rampSpeed = 0;
+
+function stopSpeedLoop() {
+  if (speedTimer) {
+    clearInterval(speedTimer);
+    speedTimer = null;
+    $('btnSpeedLoop').textContent = 'Bắt đầu lặp';
+  }
+}
+
+function toggleSpeedLoop() {
+  if (speedTimer) {
+    stopSpeedLoop();
+    return;
+  }
+  const period = Math.max(100, Number($('c4period').value) | 0);
+  rampSpeed = 0;
+  speedTimer = setInterval(async () => {
+    let speed = clampByte('c4spd');
+    if ($('c4ramp').checked) {
+      speed = rampSpeed;
+      rampSpeed = rampSpeed >= 120 ? 0 : rampSpeed + 5;
+      $('c4spd').value = speed;
+    }
+    try {
+      await sendC4(speed);
+    } catch (e) {
+      log(e.message, 'err');
+      stopSpeedLoop();
+    }
+  }, period);
+  $('btnSpeedLoop').textContent = 'Dừng lặp';
+}
+
+async function run(fn) {
+  try {
+    await fn();
+  } catch (e) {
+    log(e.message, 'err');
+  }
+}
+
+// ------------------------------------------------------------------ khởi tạo UI
+
+function setNow() {
+  $('c3utc').value = String(Math.floor(Date.now() / 1000));
+  $('c3tz').value = String(-new Date().getTimezoneOffset() * 60);
+}
+
+function updatePskField() {
+  const mode = $('pskSel').value;
+  const field = $('pskHex');
+  if (mode === 'oem') {
+    field.value = OEM_PSK_HEX;
+  } else if (mode === 'wrong') {
+    field.value = WRONG_PSK_HEX;
+  }
+  field.readOnly = mode !== 'custom';
+}
+
+fillSelect('c5ban1', BANS, 1);
+fillSelect('c5ban2', BANS, 0);
+fillSelect('c5t0', SIGNS, 0x0A);
+fillSelect('c5t1', SIGNS, 0);
+updatePskField();
+setNow();
+updateC5Info();
+
+if (!navigator.bluetooth) {
+  log('Trình duyệt không hỗ trợ Web Bluetooth (dùng Chrome/Edge, mở qua http://localhost)', 'err');
+}
+
+$('pskSel').addEventListener('change', updatePskField);
+$('btnConnect').addEventListener('click', () => connect(false));
+$('btnConnectAll').addEventListener('click', () => connect(true));
+$('btnDisconnect').addEventListener('click', () => {
+  if (device && device.gatt.connected) {
+    device.gatt.disconnect();
+  }
+});
+$('btnAuth').addEventListener('click', () => run(authenticate));
+$('btnNow').addEventListener('click', setNow);
+$('btnSpeedLoop').addEventListener('click', toggleSpeedLoop);
+$('btnReplay').addEventListener('click', () => run(async () => {
+  if (!lastPacket) {
+    throw new Error('Chưa gửi gói nào');
+  }
+  await writeCtrl(lastPacket.pkt, `${lastPacket.label} (REPLAY, firmware phải bỏ qua)`);
+}));
+$('c5road').addEventListener('input', updateC5Info);
+$('c5hardcut').addEventListener('change', updateC5Info);
+$('btnClear').addEventListener('click', () => {
+  $('log').textContent = '';
+});
+document.querySelectorAll('button[data-cmd]').forEach((btn) => {
+  btn.addEventListener('click', () => run(async () => {
+    switch (btn.dataset.cmd) {
+      case 'c2':
+        await sendC2();
+        break;
+      case 'c3':
+        await sendC3();
+        break;
+      case 'c4':
+        await sendC4(clampByte('c4spd'));
+        break;
+      case 'c5':
+        await sendC5();
+        break;
+    }
+  }));
+});
+</script>
+</body>
+</html>
